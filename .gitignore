@@ -1,0 +1,11 @@
+# Python cache
+__pycache__/
+
+# Virtual environments
+venv/
+
+# Large or temporary files
+*.pkl
+*.pt
+*.h5
+*.model
