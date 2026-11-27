@@ -1,61 +1,144 @@
+import threading
+from collections import OrderedDict
+
 import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
+
 
 class SemanticCache:
     """
-    Semantic Cache integrated with FAISS embeddings.
+    Bounded semantic cache: normalized embeddings, NumPy cosine similarity,
+    and LRU eviction.
 
-    Concept:
-    --------
-    1. FAISS handles fast vector search for documents.
-       - Each document and query is represented as a dense vector.
-       - FAISS quickly finds nearest neighbors instead of scanning all docs.
+    Data layout (this is what keeps lookups correct):
+      - query_embeddings: matrix, one row per cached query. A row never
+        changes meaning while its entry is alive.
+      - row_to_entry / entry_to_row: explicit maps between a matrix row and
+        an entry id.
+      - cached_results: OrderedDict of entry_id -> result, kept in LRU order
+        (least recently used first).
 
-    2. Semantic Cache avoids recomputation for very similar queries:
-       - If a new query is similar to a previously seen query, we return the cached result.
-       - Otherwise, FAISS is called to search the dataset.
-
-    Together:
-    ---------
-    Cache → avoids repeated work for similar queries
-    FAISS → retrieves nearest documents quickly
+    The matrix row order and the LRU order are DIFFERENT things. The best
+    matching row must be translated to an entry id through row_to_entry,
+    never by indexing into the LRU-ordered dictionary.
     """
 
-    def __init__(self, similarity_threshold=0.90):
+    def __init__(self, similarity_threshold=0.85, max_entries=1000):
+        if not -1.0 <= similarity_threshold <= 1.0:
+            raise ValueError(
+                "similarity_threshold must be between -1 and 1."
+            )
+
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1.")
+
         self.similarity_threshold = similarity_threshold
-        self.query_embeddings = []
-        self.cached_results = []
-        print("\n[Semantic Cache] Initialized. Will store past query results to save computation.")
+        self.max_entries = max_entries
+
+        self.query_embeddings = None
+        self.cached_results = OrderedDict()  # entry_id -> result, LRU order
+        self.row_to_entry = []               # row index -> entry_id
+        self.entry_to_row = {}               # entry_id -> row index
+        self.next_id = 0
+        self.lock = threading.RLock()
+
+        print(
+            "\n[Semantic Cache] Initialized "
+            f"(threshold={similarity_threshold}, "
+            f"capacity={max_entries})."
+        )
+
+    @staticmethod
+    def _normalize(embedding):
+        vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+
+        if vector.size == 0:
+            raise ValueError("Embedding cannot be empty.")
+
+        if not np.all(np.isfinite(vector)):
+            raise ValueError("Embedding contains invalid values.")
+
+        norm = np.linalg.norm(vector)
+
+        if norm == 0:
+            raise ValueError("Embedding cannot be a zero vector.")
+
+        return vector / norm
+
+    def _ensure_matrix(self, dimension):
+        if self.query_embeddings is None:
+            self.query_embeddings = np.zeros(
+                (self.max_entries, dimension), dtype=np.float32
+            )
+        elif self.query_embeddings.shape[1] != dimension:
+            raise ValueError(
+                "Query embedding dimension does not match cache."
+            )
 
     def check_cache(self, query_embedding):
-        """
-        Check if a similar query exists in cache.
-        Returns cached result if similarity >= threshold, else None.
-        """
-        if len(self.query_embeddings) == 0:
-            print("\n[Cache] Empty → FAISS will perform nearest neighbor search.")
-            return None
+        """Return the best cached result at or above the threshold, else None."""
+        query_vector = self._normalize(query_embedding)
 
-        similarities = cosine_similarity([query_embedding], self.query_embeddings)[0]
-        best_idx = np.argmax(similarities)
-        best_score = similarities[best_idx]
+        with self.lock:
+            if not self.row_to_entry:
+                return None
 
-        print(f"\n[Cache] Highest similarity with past query: {best_score:.3f}")
+            self._ensure_matrix(query_vector.size)
 
-        if best_score >= self.similarity_threshold:
-            print("[Cache] Cache hit! Returning stored result.")
-            return self.cached_results[best_idx]
+            count = len(self.row_to_entry)
+            similarities = self.query_embeddings[:count] @ query_vector
 
-        print("[Cache] No similar query found → Proceeding with FAISS search.")
-        return None
+            best_row = int(np.argmax(similarities))
+            best_score = float(similarities[best_row])
+
+            if best_score < self.similarity_threshold:
+                return None
+
+            # Translate the matrix row to its entry id explicitly.
+            entry_id = self.row_to_entry[best_row]
+
+            # Mark as most recently used. This changes LRU order only;
+            # the matrix rows are untouched.
+            self.cached_results.move_to_end(entry_id)
+
+            output = dict(self.cached_results[entry_id])
+            output["cache_similarity"] = best_score
+
+            return output
 
     def add_to_cache(self, query_embedding, result):
-        """
-        Add a query and its search result to cache.
-        """
-        self.query_embeddings.append(query_embedding)
-        self.cached_results.append(result)
-        print(f"[Cache] Query stored in cache. Total cached queries: {len(self.query_embeddings)}")
+        vector = self._normalize(query_embedding)
+
+        with self.lock:
+            self._ensure_matrix(vector.size)
+
+            if len(self.cached_results) >= self.max_entries:
+                self._evict_least_recently_used()
+
+            entry_id = self.next_id
+            self.next_id += 1
+
+            row = len(self.row_to_entry)
+            self.query_embeddings[row] = vector
+            self.row_to_entry.append(entry_id)
+            self.entry_to_row[entry_id] = row
+
+            self.cached_results[entry_id] = dict(result)
+
+    def _evict_least_recently_used(self):
+        """Remove the LRU entry and keep rows 0..n-1 densely packed."""
+        old_id, _ = self.cached_results.popitem(last=False)
+        freed_row = self.entry_to_row.pop(old_id)
+        last_row = len(self.row_to_entry) - 1
+
+        if freed_row != last_row:
+            # Move the last row into the freed slot (O(1)), then fix maps.
+            last_id = self.row_to_entry[last_row]
+            self.query_embeddings[freed_row] = self.query_embeddings[last_row]
+            self.row_to_entry[freed_row] = last_id
+            self.entry_to_row[last_id] = freed_row
+
+        self.row_to_entry.pop()
 
     def get_cache_size(self):
-        return len(self.query_embeddings)
+        with self.lock:
+            return len(self.cached_results)
